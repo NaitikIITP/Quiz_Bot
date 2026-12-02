@@ -1,14 +1,15 @@
 import json
-import os
+import random
 import re
-from typing import List, Tuple
+from collections import Counter
+from io import BytesIO
 
 import streamlit as st
-from openai import OpenAI
+from pypdf import PdfReader
+from pptx import Presentation
 
-st.set_page_config(page_title="Slide-to-Quiz AI", page_icon="🧠", layout="wide")
+st.set_page_config(page_title="Slide-to-Quiz", page_icon="🧠", layout="wide")
 
-# Dark study-room theme with photographic study imagery and subtle hover motion.
 st.markdown("""
 <style>
 :root { color-scheme: dark; }
@@ -30,187 +31,283 @@ h1, h2, h3, p, label, [data-testid="stMarkdownContainer"] { color: #edf2f7; }
 .stButton > button, .stDownloadButton > button, [data-testid="stFormSubmitButton"] button {
   border-radius: 12px; border: 1px solid rgba(96,165,250,.45);
   background: linear-gradient(120deg,#2563eb,#0f766e); color: white; font-weight: 650;
-  transition: transform .18s ease, box-shadow .18s ease;
-}
-.stButton > button:hover, .stDownloadButton > button:hover, [data-testid="stFormSubmitButton"] button:hover {
-  transform: translateY(-2px); box-shadow: 0 10px 28px rgba(37,99,235,.25); color: white;
 }
 [data-baseweb="input"] input, [data-baseweb="select"] > div, textarea {
   background: rgba(9,18,32,.9) !important; color: #f8fafc !important;
 }
 .study-hero { padding: 28px 30px; margin: 8px 0 22px; border: 1px solid rgba(148,163,184,.24);
-  border-radius: 22px; background: linear-gradient(90deg,rgba(7,13,24,.97),rgba(7,13,24,.78) 58%,rgba(7,13,24,.35));
-  box-shadow: 0 18px 55px rgba(0,0,0,.28); }
+  border-radius: 22px; background: linear-gradient(90deg,rgba(7,13,24,.97),rgba(7,13,24,.78) 58%,rgba(7,13,24,.35)); }
 .study-hero h1 { font-size: clamp(1.8rem,4vw,2.7rem); margin: 0 0 8px; }
 .study-hero p { color: #cbd5e1; margin: 0; max-width: 700px; }
-.study-tiles { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin: 0 0 24px; }
-.study-tile { min-height:105px; display:flex; align-items:end; padding:14px; border-radius:16px;
-  border:1px solid rgba(203,213,225,.22); background-size:cover; background-position:center;
-  box-shadow: inset 0 -55px 45px rgba(2,6,23,.78); transition:transform .22s ease, filter .22s ease; }
-.study-tile:hover { transform:translateY(-5px) scale(1.012); filter:brightness(1.12); }
-.study-tile span { font-weight:700; color:#fff; text-shadow:0 2px 8px #000; }
-@media(max-width:700px){.study-tiles{grid-template-columns:1fr}.study-tile{min-height:85px}.study-hero{padding:22px}}
 </style>
 <div class="study-hero">
-  <h1>🧠 Slide-to-Quiz AI</h1>
-  <p>Turn your lecture PDFs and slides into clear revision notes and exam-focused practice.</p>
-</div>
-<div class="study-tiles">
-  <div class="study-tile" style="background-image:url('https://images.unsplash.com/photo-1507842217343-583bb7270b66?auto=format&fit=crop&w=700&q=80')"><span>📚 Learn with focus</span></div>
-  <div class="study-tile" style="background-image:url('https://images.unsplash.com/photo-1498050108023-c5249f4df085?auto=format&fit=crop&w=700&q=80')"><span>💻 Organise your study</span></div>
-  <div class="study-tile" style="background-image:url('https://images.unsplash.com/photo-1455390582262-044cdead277a?auto=format&fit=crop&w=700&q=80')"><span>✍️ Revise & practise</span></div>
+  <h1>🧠 Slide-to-Quiz</h1>
+  <p>Turn lecture PDFs and PowerPoint slides into revision notes and practice questions — no API key required.</p>
 </div>
 """, unsafe_allow_html=True)
 
-st.caption("Upload your study material, optionally add PYQs, and choose how you want to prepare.")
+st.caption("This version uses local Python rules and templates. It does not send your documents to an AI provider.")
 
-with st.sidebar:
-    st.header("API settings")
-    api_key = st.text_input("OpenAI API key", type="password", help="Used only during this app session; it is not saved by this app.")
-    model = st.text_input("API model", value=os.getenv("OPENAI_MODEL", "gpt-4.1"), help="Use a model name enabled for your API account.")
-    st.caption("API usage may incur charges on your OpenAI account.")
+STOP_WORDS = set("""
+a an the and or but if then than so of in on at to for from by with as is are was were be been being
+it its this that these those into about over under between through during which who what when where why
+how can could may might will would should have has had do does did not no we you they them their our
+your i he she his her also such more most less very many much some any each other both all one two
+""".split())
 
-st.subheader("1. Upload your study material")
-material_kind = st.radio(
-    "What would you like to upload?",
-    ["PDFs only", "Slides only", "Both PDFs and slides"],
-    horizontal=True,
-)
+def clean_text(text):
+    text = text.replace("\x00", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
-pdf_files, slide_files = [], []
-if material_kind in ("PDFs only", "Both PDFs and slides"):
-    pdf_files = st.file_uploader(
-        "Upload study PDFs",
-        type=["pdf"],
-        accept_multiple_files=True,
-        key="study_pdfs",
-        help="You can select multiple PDFs. PDFs are recommended for material containing diagrams or scanned pages.",
-    ) or []
-if material_kind in ("Slides only", "Both PDFs and slides"):
-    slide_files = st.file_uploader(
-        "Upload lecture slides",
-        type=["pptx", "ppt"],
-        accept_multiple_files=True,
-        key="study_slides",
-        help="Upload PowerPoint slide files. If your slides contain complex diagrams, exporting them as PDF can preserve their appearance.",
-    ) or []
+def extract_pdf(uploaded_file):
+    reader = PdfReader(BytesIO(uploaded_file.getvalue()))
+    chunks = []
+    for page_no, page in enumerate(reader.pages, start=1):
+        text = clean_text(page.extract_text() or "")
+        if text:
+            chunks.append({"text": text, "location": f"{uploaded_file.name}, page {page_no}"})
+    return chunks
 
-st.subheader("2. Upload previous-year questions (optional)")
-pyq_files = st.file_uploader(
-    "Upload PYQ PDFs (optional)",
-    type=["pdf"],
-    accept_multiple_files=True,
-    key="pyq_pdfs",
-    help="Keep PYQs separate from study material. They help the AI identify exam patterns and commonly tested topics.",
-) or []
-if not pyq_files:
-    st.caption("No PYQs uploaded? No problem — the AI will create relevant content from your PDFs and slides alone.")
+def extract_pptx(uploaded_file):
+    prs = Presentation(BytesIO(uploaded_file.getvalue()))
+    chunks = []
+    for slide_no, slide in enumerate(prs.slides, start=1):
+        parts = []
+        for shape in slide.shapes:
+            if getattr(shape, "has_text_frame", False):
+                value = shape.text.strip()
+                if value:
+                    parts.append(value)
+            if getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    parts.append(" | ".join(cell.text.strip() for cell in row.cells))
+        text = clean_text("\n".join(parts))
+        if text:
+            chunks.append({"text": text, "location": f"{uploaded_file.name}, slide {slide_no}"})
+    return chunks
 
-st.subheader("3. Choose what you want to generate")
-study_mode = st.radio(
-    "Select a study mode",
-    ["Notes only", "Quiz only", "Notes + Quiz"],
-    horizontal=True,
-)
+def split_sentences(text):
+    # Keep reasonably complete sentences; bullets and headings are also retained.
+    raw = re.split(r"(?<=[.!?])\s+|\n+", text)
+    out = []
+    for item in raw:
+        item = re.sub(r"^[\s•\-–*#\d.)]+", "", item).strip()
+        if 7 <= len(item.split()) <= 55 and len(item) >= 35:
+            out.append(item)
+    return out
 
-notes_length = None
-quiz_count = None
-difficulty = None
-answer_mode = None
-question_types = ["Single-correct MCQ", "Multiple-correct MCQ", "True/False"]
-focus = st.text_input("Optional topic focus", placeholder="e.g. important definitions, derivations, applications, key formulas")
+def words(text):
+    return re.findall(r"[A-Za-z][A-Za-z'-]{2,}", text.lower())
 
-if study_mode in ("Notes only", "Notes + Quiz"):
-    st.markdown("#### Notes format")
-    notes_length = st.radio("How detailed should the notes be?", ["5-minute notes", "15-minute notes", "Full-length notes"], horizontal=True)
+def keywords(text, limit=80):
+    counts = Counter(w for w in words(text) if w not in STOP_WORDS and len(w) > 3)
+    return [w for w, _ in counts.most_common(limit)]
 
-if study_mode in ("Quiz only", "Notes + Quiz"):
-    st.markdown("#### Quiz settings")
-    difficulty = st.radio("Choose question difficulty", ["Easy", "Moderate", "Hard", "All difficulty levels"], horizontal=True)
-    quiz_count = st.number_input("Enter the number of questions", min_value=1, value=20, step=1)
-    answer_mode = st.radio(
-        "When should answers be shown?",
-        ["After every question (practice mode)", "After finishing the whole quiz (exam mode)"],
-        horizontal=False,
+def sentence_score(sentence, global_terms):
+    ws = words(sentence)
+    if not ws:
+        return 0
+    unique = set(w for w in ws if w not in STOP_WORDS)
+    return sum(global_terms.get(w, 0) for w in unique) / (len(unique) ** 0.5)
+
+def build_notes(chunks, length, focus):
+    all_text = "\n".join(c["text"] for c in chunks)
+    sentences = []
+    for chunk in chunks:
+        for sentence in split_sentences(chunk["text"]):
+            sentences.append((sentence, chunk["location"]))
+    if not sentences:
+        return "No selectable text was found. If this is a scanned PDF, run OCR on it and upload the searchable PDF."
+    freq = Counter(w for w in words(all_text) if w not in STOP_WORDS)
+    focus_terms = set(words(focus)) if focus else set()
+    ranked = sorted(
+        sentences,
+        key=lambda item: sentence_score(item[0], freq) + (2.0 if focus_terms.intersection(words(item[0])) else 0),
+        reverse=True
     )
-    question_types = st.multiselect(
-        "Question types",
-        ["Single-correct MCQ", "Multiple-correct MCQ", "True/False"],
-        default=["Single-correct MCQ"],
+    limits = {"5-minute notes": 12, "15-minute notes": 28, "Full-length notes": 55}
+    selected = ranked[:limits[length]]
+    # Restore source order for readable notes.
+    selected_ids = {id(x) for x in selected}
+    ordered = [x for x in sentences if x in selected]
+    lines = ["# Study Notes", "", "> Extractive notes created from the uploaded material. Review the cited source locations for context.", ""]
+    for sentence, location in ordered:
+        lines.append(f"- {sentence}  ")
+        lines.append(f"  *Source: {location}*")
+    return "\n".join(lines)
+
+def make_distractors(answer, pool, count=3):
+    candidates = []
+    for item in pool:
+        item = item.strip().rstrip(".")
+        if item and item.lower() != answer.lower() and item.lower() not in [x.lower() for x in candidates]:
+            candidates.append(item)
+    random.shuffle(candidates)
+    return candidates[:count]
+
+def create_questions(chunks, count, difficulty, selected_types, focus, pyq_text=""):
+    source_sentences = []
+    for chunk in chunks:
+        for sentence in split_sentences(chunk["text"]):
+            source_sentences.append({"text": sentence, "location": chunk["location"]})
+    if not source_sentences:
+        return {"title": "Study Quiz", "source_summary": [], "questions": [], "limitations": "No readable text was extracted from the uploaded files."}
+
+    all_text = "\n".join(c["text"] for c in chunks)
+    terms = keywords(all_text, 120)
+    pyq_terms = set(keywords(pyq_text, 40)) if pyq_text else set()
+    focus_terms = set(words(focus)) if focus else set()
+    freq = Counter(words(all_text))
+    ranked = sorted(
+        source_sentences,
+        key=lambda x: sentence_score(x["text"], freq)
+        + (2.5 if focus_terms.intersection(words(x["text"])) else 0)
+        + (1.2 if pyq_terms.intersection(words(x["text"])) else 0),
+        reverse=True
     )
+    # Remove near-duplicate sentences.
+    unique = []
+    seen = set()
+    for item in ranked:
+        norm = re.sub(r"\W+", "", item["text"].lower())
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(item)
 
-st.divider()
+    term_pool = [t for t in terms if t not in STOP_WORDS]
+    questions = []
+    used = set()
+    type_cycle = [t for t in selected_types]
+    random.shuffle(type_cycle)
 
-NOTES_INSTRUCTIONS = """You are an expert university study-notes writer. Create accurate, well-organised notes from the uploaded study material. Treat the study PDFs/slides as the source of truth. Use PYQs, if supplied, only to identify exam emphasis and recurring themes; do not treat a PYQ as proof of a factual answer. Cover important definitions, concepts, formulas, assumptions, diagrams described in the source, examples, applications, and relationships. Do not invent missing facts. Use clear headings, bullets, tables where useful, and explain technical terms simply. Cite page/slide/section locations when identifiable. If a detail is unclear or absent, say so rather than guessing."""
+    def add_question(q):
+        signature = re.sub(r"\W+", "", q["question"].lower())
+        if signature not in used:
+            used.add(signature)
+            questions.append(q)
 
-QUIZ_INSTRUCTIONS = """You are an expert university-level exam setter. Create a highly relevant quiz grounded in the uploaded study PDFs/slides. PYQs, when supplied, are a separate exam-pattern reference: analyse recurring topics, question styles, depth, and emphasis, but do not merely copy old questions. If no PYQs are supplied, derive the quiz from important concepts in the study material. Do not invent unsupported facts. Avoid duplicates and trivial wording-only questions. Questions must be self-contained, unambiguous, and answerable from the study material. Include a concise explanation and source page/slide/section for each question when possible. Generate the requested number only if the source supports that many distinct good questions; otherwise return fewer and explain the limitation. Return ONLY valid JSON with this structure:
-{
- "title": "short quiz title",
- "source_summary": ["important finding"],
- "questions": [
-  {"type":"single", "question":"...", "options":["...","...","...","..."], "answer":["exact option text"], "explanation":"...", "source_location":"..."},
-  {"type":"multiple", "question":"...", "options":["...","...","...","..."], "answer":["...","..."], "explanation":"...", "source_location":"..."},
-  {"type":"true_false", "question":"...", "options":["True","False"], "answer":["True"], "explanation":"...", "source_location":"..."}
- ],
- "limitations":"empty string if none; otherwise explain any source limitation"
-}
-For single, exactly four plausible options and exactly one correct answer. For multiple, four plausible options and at least two correct answers. For true_false, exactly True and False options and one correct answer. Keep answer values identical to their option text. Never reveal the answer in the question."""
+    for item in unique:
+        if len(questions) >= count:
+            break
+        sentence = item["text"].strip().rstrip(".")
+        loc = item["location"]
+        sentence_words = words(sentence)
+        if len(sentence_words) < 7:
+            continue
 
-MIME_TYPES = {
-    "pdf": "application/pdf",
-    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "ppt": "application/vnd.ms-powerpoint",
-}
+        # A keyword blank question, where the answer is present verbatim in the source.
+        if "Single-correct MCQ" in selected_types and len(questions) < count:
+            candidates = [w for w in re.findall(r"\b[A-Za-z][A-Za-z'-]{3,}\b", sentence)
+                          if w.lower() not in STOP_WORDS and w.lower() in term_pool]
+            if candidates:
+                if difficulty == "Easy":
+                    answer_word = max(candidates, key=lambda w: freq[w.lower()])
+                elif difficulty == "Hard":
+                    answer_word = min(candidates, key=lambda w: freq[w.lower()])
+                elif difficulty == "All difficulty levels":
+                    answer_word = random.choice(candidates)
+                else:
+                    ordered_candidates = sorted(candidates, key=lambda w: freq[w.lower()])
+                    answer_word = ordered_candidates[len(ordered_candidates) // 2]
+                pattern = re.compile(re.escape(answer_word), re.I)
+                stem = pattern.sub("________", sentence, count=1)
+                distractors = make_distractors(answer_word, [t for t in term_pool if t.lower() != answer_word.lower()], 3)
+                if len(distractors) == 3:
+                    options = [answer_word] + distractors
+                    random.shuffle(options)
+                    add_question({
+                        "type": "single",
+                        "question": f"Complete the statement from the study material: {stem}.",
+                        "options": options,
+                        "answer": [answer_word],
+                        "explanation": f"The uploaded material states: “{sentence}.”",
+                        "source_location": loc
+                    })
 
+        if len(questions) >= count:
+            break
 
-def parse_json(raw: str):
-    raw = raw.strip()
-    raw = re.sub(r"^```(?:json)?\s*", "", raw)
-    raw = re.sub(r"\s*```$", "", raw)
-    return json.loads(raw)
+        # True/False: statements are direct paraphrase-free extracts and therefore marked True.
+        if "True/False" in selected_types and len(questions) < count:
+            add_question({
+                "type": "true_false",
+                "question": f"According to the uploaded material, the following statement is correct: {sentence}.",
+                "options": ["True", "False"],
+                "answer": ["True"],
+                "explanation": f"This statement is taken directly from the source: “{sentence}.”",
+                "source_location": loc
+            })
 
+        # Definition / concept recognition MCQ using other source sentences as distractors.
+        if "Single-correct MCQ" in selected_types and len(questions) < count and len(sentence.split()) >= 9:
+            first = re.match(r"^([A-Z][A-Za-z0-9-]*(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2})\s+(?:is|are|refers to|means|can be defined as)\s+(.+)$", sentence)
+            if first:
+                concept = first.group(1)
+                distractors = make_distractors(sentence, [x["text"] for x in unique if x["text"] != sentence], 3)
+                if len(distractors) == 3:
+                    options = [sentence] + distractors
+                    random.shuffle(options)
+                    add_question({
+                        "type": "single",
+                        "question": f"Which statement best describes {concept}, according to the uploaded material?",
+                        "options": options,
+                        "answer": [sentence],
+                        "explanation": f"The source defines/describes {concept} as: {sentence}.",
+                        "source_location": loc
+                    })
 
-def upload_inputs(client: OpenAI, files) -> Tuple[List[dict], List[str]]:
-    content = []
-    uploaded_ids = []
-    for file in files:
-        ext = file.name.rsplit(".", 1)[-1].lower()
-        if ext not in MIME_TYPES:
-            raise ValueError(f"Unsupported file type: {file.name}")
-        if file.size > 50 * 1024 * 1024:
-            raise ValueError(f"{file.name} is larger than 50 MB. Please upload a smaller file.")
-        result = client.files.create(file=(file.name, file.getvalue(), MIME_TYPES[ext]), purpose="user_data")
-        uploaded_ids.append(result.id)
-        content.append({"type": "input_file", "file_id": result.id})
-    return content, uploaded_ids
+    # Multiple-correct questions are created only when a source sentence explicitly lists items.
+    if "Multiple-correct MCQ" in selected_types and len(questions) < count:
+        for item in unique:
+            if len(questions) >= count:
+                break
+            match = re.search(r"\b(?:include|includes|such as|consists of|composed of|are)\b(.+)", item["text"], re.I)
+            if not match:
+                continue
+            parts = [p.strip(" .;,:") for p in re.split(r",| and ", match.group(1)) if len(p.strip().split()) <= 5]
+            parts = [p for p in parts if 1 <= len(p.split()) <= 5]
+            if len(parts) >= 2:
+                correct = parts[:min(3, len(parts))]
+                wrong = make_distractors(" ".join(correct), term_pool, 4-len(correct))
+                opts = list(dict.fromkeys(correct + wrong))
+                if len(opts) >= 4:
+                    opts = opts[:4]
+                    add_question({
+                        "type": "multiple",
+                        "question": f"Which of the following items are identified in this source statement? (Select all that apply.) {item['text']}",
+                        "options": opts,
+                        "answer": correct,
+                        "explanation": f"The relevant source statement is: {item['text']}",
+                        "source_location": item["location"]
+                    })
 
+    # If selected types did not yield enough safe questions, explain rather than fabricate.
+    limitations = ""
+    if len(questions) < count:
+        limitations = (
+            f"The source supported {len(questions)} distinct template-based questions, fewer than the "
+            f"{count} requested. Add more searchable text or select more question types. This rule-based "
+            "generator deliberately avoids inventing unsupported answers."
+        )
+    questions = questions[:count]
+    return {
+        "title": "Study Material Quiz",
+        "source_summary": [f"Frequently occurring source terms: {', '.join(terms[:12])}"] if terms else [],
+        "questions": questions,
+        "limitations": limitations
+    }
 
-def call_model(client: OpenAI, model_name: str, file_content: List[dict], prompt: str) -> str:
-    content = list(file_content)
-    content.append({"type": "input_text", "text": prompt})
-    response = client.responses.create(
-        model=model_name,
-        input=[{"role": "user", "content": content}],
-    )
-    return response.output_text
-
-
-def render_notes(notes_text: str):
+def render_notes(notes_text):
     st.markdown(notes_text)
-    st.download_button(
-        "Download notes (.md)",
-        data=notes_text,
-        file_name="study_notes.md",
-        mime="text/markdown",
-        use_container_width=False,
-    )
-
+    st.download_button("Download notes (.md)", data=notes_text, file_name="study_notes.md",
+                       mime="text/markdown")
 
 def normalise_answers(answer):
     if isinstance(answer, str):
         return [answer]
     return answer if isinstance(answer, list) else []
-
 
 def show_question_feedback(question, selected, index):
     correct = normalise_answers(question.get("answer", []))
@@ -223,7 +320,6 @@ def show_question_feedback(question, selected, index):
         st.caption("Source: " + str(question["source_location"]))
     st.session_state.setdefault("practice_checked", {})[str(index)] = True
 
-
 def render_practice_quiz(questions):
     st.caption("Practice mode: submit each question to see its answer and explanation immediately.")
     for i, question in enumerate(questions):
@@ -231,9 +327,8 @@ def render_practice_quiz(questions):
             st.markdown(f"### Question {i + 1}")
             st.write(question.get("question", ""))
             options = question.get("options", [])
-            qtype = question.get("type", "single")
             key = f"practice_answer_{i}"
-            if qtype == "multiple":
+            if question.get("type") == "multiple":
                 selected = st.multiselect("Select all correct answers", options, key=key)
             else:
                 chosen = st.radio("Choose one answer", options, key=key, index=None)
@@ -246,7 +341,6 @@ def render_practice_quiz(questions):
                     st.session_state.setdefault("practice_submissions", {})[str(i)] = selected
             if st.session_state.get("practice_checked", {}).get(str(i)):
                 show_question_feedback(question, st.session_state.get("practice_submissions", {}).get(str(i), selected), i)
-
 
 def render_exam_quiz(questions):
     st.caption("Exam mode: answers and explanations stay hidden until you submit the complete quiz.")
@@ -283,59 +377,91 @@ def render_exam_quiz(questions):
                 st.info(question["explanation"])
             if question.get("source_location"):
                 st.caption("Source: " + str(question["source_location"]))
-        st.metric("Your score", f"{score} / {len(questions)}", f"{score / len(questions) * 100:.1f}%")
+        st.metric("Your score", f"{score} / {len(questions)}",
+                  f"{score / len(questions) * 100:.1f}%" if questions else "0%")
 
+st.sidebar.header("About this version")
+st.sidebar.success("No API key • No AI API charges")
+st.sidebar.caption("Question generation is rule-based. Output quality depends on how much readable text is in your files.")
+
+st.subheader("1. Upload your study material")
+material_kind = st.radio("What would you like to upload?",
+                         ["PDFs only", "Slides only", "Both PDFs and slides"], horizontal=True)
+
+pdf_files, slide_files = [], []
+if material_kind in ("PDFs only", "Both PDFs and slides"):
+    pdf_files = st.file_uploader("Upload study PDFs", type=["pdf"], accept_multiple_files=True,
+                                 key="study_pdfs") or []
+if material_kind in ("Slides only", "Both PDFs and slides"):
+    slide_files = st.file_uploader("Upload lecture slides", type=["pptx"], accept_multiple_files=True,
+                                   key="study_slides",
+                                   help="Upload .pptx files. Convert older .ppt files to .pptx first.") or []
+
+st.subheader("2. Upload previous-year questions (optional)")
+pyq_files = st.file_uploader("Upload PYQ PDFs (optional)", type=["pdf"], accept_multiple_files=True,
+                             key="pyq_pdfs") or []
+
+st.subheader("3. Choose what you want to generate")
+study_mode = st.radio("Select a study mode", ["Notes only", "Quiz only", "Notes + Quiz"], horizontal=True)
+notes_length = None
+quiz_count = None
+difficulty = None
+answer_mode = None
+question_types = ["Single-correct MCQ"]
+focus = st.text_input("Optional topic focus", placeholder="e.g. definitions, applications, formulas")
+
+if study_mode in ("Notes only", "Notes + Quiz"):
+    st.markdown("#### Notes format")
+    notes_length = st.radio("How detailed should the notes be?",
+                            ["5-minute notes", "15-minute notes", "Full-length notes"], horizontal=True)
+
+if study_mode in ("Quiz only", "Notes + Quiz"):
+    st.markdown("#### Quiz settings")
+    difficulty = st.radio("Choose question difficulty", ["Easy", "Moderate", "Hard", "All difficulty levels"],
+                          horizontal=True)
+    quiz_count = st.number_input("Enter the number of questions", min_value=1, value=20, step=1)
+    answer_mode = st.radio("When should answers be shown?",
+                           ["After every question (practice mode)", "After finishing the whole quiz (exam mode)"])
+    question_types = st.multiselect("Question types",
+                                    ["Single-correct MCQ", "Multiple-correct MCQ", "True/False"],
+                                    default=["Single-correct MCQ"])
+
+st.divider()
 
 if st.button("Generate study material", type="primary", use_container_width=True):
     study_files = list(pdf_files) + list(slide_files)
     if not study_files:
-        st.error("Please upload at least one study PDF or slide file.")
-        st.stop()
-    if not api_key.strip():
-        st.error("Enter your OpenAI API key in the sidebar.")
+        st.error("Please upload at least one study PDF or PowerPoint slide file.")
         st.stop()
     if study_mode in ("Quiz only", "Notes + Quiz") and not question_types:
         st.error("Select at least one question type.")
         st.stop()
 
-    client = OpenAI(api_key=api_key.strip())
-    uploaded_ids = []
     try:
-        with st.spinner("Uploading and analysing your study material..."):
-            study_content, ids = upload_inputs(client, study_files)
-            uploaded_ids.extend(ids)
-            pyq_content = []
-            if pyq_files:
-                pyq_content, ids = upload_inputs(client, pyq_files)
-                uploaded_ids.extend(ids)
+        with st.spinner("Extracting text and preparing your study material..."):
+            study_chunks = []
+            for file in pdf_files:
+                study_chunks.extend(extract_pdf(file))
+            for file in slide_files:
+                study_chunks.extend(extract_pptx(file))
+            if not any(c["text"].strip() for c in study_chunks):
+                st.error("No readable text was found. Scanned PDFs need OCR before upload.")
+                st.stop()
 
-            all_content = study_content + pyq_content
-            pyq_note = (
-                "Separate PYQ files have been supplied after the study material. Analyse them as exam-pattern references: identify recurring topics, style, and depth. Do not treat old questions as the only possible questions."
-                if pyq_files else
-                "No PYQs were supplied. Base all notes and questions on the uploaded study material, selecting important concepts and likely exam-relevant ideas from that material."
-            )
-            focus_note = focus.strip() or "No special focus; cover the most important material in a balanced way."
+            pyq_chunks = []
+            for file in pyq_files:
+                pyq_chunks.extend(extract_pdf(file))
+            pyq_text = "\n".join(c["text"] for c in pyq_chunks)
 
             generated_notes = None
             if study_mode in ("Notes only", "Notes + Quiz"):
-                notes_prompt = f"""{NOTES_INSTRUCTIONS}\n\nCreate {notes_length.lower()}.\nUser focus: {focus_note}\n{pyq_note}\n\nFor 5-minute notes, prioritise only the highest-value revision points. For 15-minute notes, explain the main concepts with enough detail to revise effectively. For full-length notes, cover the uploaded study material comprehensively without unnecessary repetition. Format the result in readable Markdown."""
-                generated_notes = call_model(client, model, all_content, notes_prompt)
+                generated_notes = build_notes(study_chunks, notes_length, focus.strip())
                 st.session_state["generated_notes"] = generated_notes
 
             generated_quiz = None
             if study_mode in ("Quiz only", "Notes + Quiz"):
-                difficulty_prompt = {
-                    "Easy": "Use straightforward recall, definitions, and basic understanding questions.",
-                    "Moderate": "Use application, interpretation, conceptual comparisons, and multi-step understanding questions.",
-                    "Hard": "Use challenging conceptual reasoning, deeper applications, and carefully designed questions that require connecting ideas in the source.",
-                    "All difficulty levels": "Use a balanced mix of easy, moderate, and hard questions, distributed across the requested total.",
-                }[difficulty]
-                notes_context = f"\n\nThe following notes were generated first. Use them as an organised guide, but verify question facts against the original uploaded study material:\n{generated_notes}" if generated_notes else ""
-                quiz_prompt = f"""{QUIZ_INSTRUCTIONS}\n\nRequested number of questions: {int(quiz_count)}.\nDifficulty: {difficulty}. {difficulty_prompt}\nAllowed question types: {', '.join(question_types)}.\nUser focus: {focus_note}\n{pyq_note}\n{notes_context}\n\nReturn the requested number when supported by the source. If it is not possible to create that many distinct, reliable questions, return fewer and explain why in limitations."""
-                generated_quiz = parse_json(call_model(client, model, all_content, quiz_prompt))
-                if not isinstance(generated_quiz, dict) or not isinstance(generated_quiz.get("questions"), list):
-                    raise ValueError("The AI response did not contain a valid quiz question list.")
+                generated_quiz = create_questions(study_chunks, int(quiz_count), difficulty,
+                                                  question_types, focus.strip(), pyq_text)
                 st.session_state["generated_quiz"] = generated_quiz
                 st.session_state["practice_checked"] = {}
                 st.session_state["practice_submissions"] = {}
@@ -348,7 +474,7 @@ if st.button("Generate study material", type="primary", use_container_width=True
             st.session_state["last_answer_mode"] = answer_mode
             st.success("Your study content is ready!")
     except Exception as exc:
-        st.error(f"Could not generate your content: {exc}")
+        st.error(f"Could not process your files: {exc}")
         st.stop()
 
 if st.session_state.get("generated_notes") and st.session_state.get("last_study_mode") in ("Notes only", "Notes + Quiz"):
@@ -361,7 +487,7 @@ if st.session_state.get("generated_quiz") and st.session_state.get("last_study_m
     st.divider()
     st.subheader(quiz.get("title", "Your generated quiz"))
     if quiz.get("source_summary"):
-        with st.expander("Important topics identified by AI", expanded=True):
+        with st.expander("Important topics identified from your files", expanded=True):
             for point in quiz.get("source_summary", []):
                 st.write("• " + str(point))
     if quiz.get("limitations"):
@@ -375,12 +501,9 @@ if st.session_state.get("generated_quiz") and st.session_state.get("last_study_m
             render_practice_quiz(questions)
         else:
             render_exam_quiz(questions)
-        st.download_button(
-            "Download quiz JSON",
-            data=json.dumps(quiz, indent=2, ensure_ascii=False),
-            file_name="generated_quiz.json",
-            mime="application/json",
-        )
+        st.download_button("Download quiz JSON", data=json.dumps(quiz, indent=2, ensure_ascii=False),
+                           file_name="generated_quiz.json", mime="application/json")
 
 st.divider()
-st.caption("Privacy: uploaded files are sent to the AI provider for processing. Avoid uploading confidential or sensitive documents. This app does not save your API key, but files uploaded to the API may be retained according to your provider's file-retention policies.")
+st.caption("Privacy: files are processed in this app session for text extraction. No OpenAI API is used. "
+           "Scanned PDFs require OCR; diagrams and images are not interpreted by this rule-based version.")
